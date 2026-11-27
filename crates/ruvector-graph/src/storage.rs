@@ -17,7 +17,7 @@ use bincode::config;
 #[cfg(feature = "storage")]
 use once_cell::sync::Lazy;
 #[cfg(feature = "storage")]
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 #[cfg(feature = "storage")]
 use redb::{Database, Durability, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -55,19 +55,213 @@ const META_KEY_NODE_LABELS_DIGEST: &str = "__atlas_node_labels_digest";
 const ATLAS_FORMAT_VERSION: &str = "1.0";
 
 #[cfg(feature = "storage")]
+/// What the pool currently knows about one path.
+///
+/// The pool used to map a path straight to `Arc<Database>`, which left
+/// the lock as the *only* thing keeping two callers off one redb file.
+/// That forced both halves of the expensive work — `Database::create`
+/// plus the seed transaction's `commit()` on the open side, redb's
+/// teardown fsync on the close side — to run inside a process-global
+/// critical section. On a multi-repo project one LRU eviction therefore
+/// stalled every other graph acquire in the process for the length of an
+/// fsync, and the desktop app visibly froze; the Go-side
+/// `TestConcurrent_EvictWhileLeased_ReadsRemainCorrect` never finished at
+/// any timeout, with four threads wedged in `graph_free`/`graph_create`.
+///
+/// The two transient states below carry that mutual exclusion *per path*
+/// instead, so the fsyncs happen with the global lock released while a
+/// competing caller for the same path still cannot act on a half-built or
+/// half-torn-down database.
+enum PoolSlot {
+    /// A live, shareable database. Cloning this `Arc` is the fast path
+    /// and is the only state that satisfies an opener immediately.
+    Open(Arc<Database>),
+    /// Someone is running `Database::create` plus the seed transaction
+    /// for this path right now. A second caller must wait for them
+    /// rather than create its own: two `Database::create` calls over one
+    /// redb file fail with "Database already open. Cannot acquire lock."
+    Opening,
+    /// The last handle for this path is being torn down and its
+    /// `Database` — and therefore redb's file lock — is not gone yet.
+    /// An opener that read this as an empty slot would call
+    /// `Database::create` against a file redb still holds open. This is
+    /// exactly the invariant the old drop-under-the-lock code defended;
+    /// naming it lets the teardown move outside the lock without
+    /// weakening it.
+    Closing,
+}
+
+#[cfg(feature = "storage")]
 // Global database connection pool to allow multiple GraphStorage instances
 // to share the same underlying database file
-static DB_POOL: Lazy<Mutex<HashMap<PathBuf, Arc<Database>>>> =
+static DB_POOL: Lazy<Mutex<HashMap<PathBuf, PoolSlot>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "storage")]
+/// Signalled whenever a transient `Opening`/`Closing` slot is resolved.
+///
+/// Waiters always re-read the map after waking, so a spurious wake — or
+/// a notification raised for a different path, since one condvar covers
+/// the whole pool — costs one extra loop and never correctness. A single
+/// condvar is deliberate: per-path condvars would have to live in the map
+/// and outlive the entry they belong to.
+static DB_POOL_CV: Condvar = Condvar::new();
+
+#[cfg(feature = "storage")]
+/// Owns a transient `Opening`/`Closing` slot and guarantees it is cleared
+/// and its waiters woken — including when the work it covers unwinds.
+///
+/// Without this, a panic inside `Database::create`, inside the seed
+/// transaction, or inside redb's teardown would leave the marker in the
+/// pool forever and every later open of that path would block on
+/// `DB_POOL_CV` for the life of the process. That failure is worse than
+/// the error being reported, because it is silent, permanent, and hits
+/// paths that had nothing to do with the panic.
+struct PoolMarker {
+    path: PathBuf,
+    /// Cleared once the caller has already replaced the marker with a
+    /// real entry under the lock. The wake-up still fires either way —
+    /// waiters are blocked on the marker's *existence*, not on how it
+    /// was resolved.
+    clear_slot: bool,
+}
+
+#[cfg(feature = "storage")]
+impl PoolMarker {
+    /// Publish `slot` for `path`. The caller must hold the pool lock and
+    /// must have just established that `path` has no entry, so this never
+    /// overwrites a live `Open`.
+    fn publish(pool: &mut HashMap<PathBuf, PoolSlot>, path: PathBuf, slot: PoolSlot) -> Self {
+        pool.insert(path.clone(), slot);
+        Self {
+            path,
+            clear_slot: true,
+        }
+    }
+
+    /// The caller has already installed the real entry under the lock, so
+    /// the marker must not remove it. Consumes `self` so the wake-up
+    /// fires immediately at the call site.
+    fn resolved(mut self) {
+        self.clear_slot = false;
+    }
+}
+
+#[cfg(feature = "storage")]
+impl Drop for PoolMarker {
+    fn drop(&mut self) {
+        if self.clear_slot {
+            // Must not be called with the pool lock held — every caller
+            // releases it before the marker goes out of scope.
+            DB_POOL.lock().remove(&self.path);
+        }
+        DB_POOL_CV.notify_all();
+    }
+}
 
 #[cfg(feature = "storage")]
 /// Storage backend for graph database
 pub struct GraphStorage {
-    db: Arc<Database>,
+    /// The pooled database. `Some` for the whole useful life of the
+    /// value; only `Drop` takes it, so that `Drop` can decide *when* the
+    /// `Database` is destroyed relative to the `DB_POOL` lock — it hands
+    /// the pool slot to a `PoolSlot::Closing` marker under the lock and
+    /// then destroys the database with the lock released (see `impl Drop`).
+    db: Option<Arc<Database>>,
+    /// Absolute path this storage was opened at — the `DB_POOL` key.
+    /// Required so `Drop` can identify its own pool entry (Atlas
+    /// intent 01 / NFR-06).
+    path: PathBuf,
     /// Optional per-write durability mode (FR-08). When set, every
     /// `begin_write()` call applies the configured durability before
     /// the first table is opened. None = redb default (Eventual).
     durability: Option<Durability>,
+}
+
+#[cfg(feature = "storage")]
+/// Release the `DB_POOL` entry once the last `GraphStorage` for a path
+/// goes away (Atlas intent 01 / NFR-06).
+///
+/// Before this existed the pool was insert-only: every distinct path
+/// cost one permanently-retained `Database` (and its file descriptors)
+/// for the lifetime of the process, so a per-`(project, repo)` graph
+/// layout made the FD budget unsatisfiable at any Go-side cap.
+///
+/// Safety argument — why a second `Database` can never be created over
+/// a live redb path:
+///
+///  * Eviction is refcount-driven, not TTL-driven. `strong_count == 2`
+///    means exactly two owners remain: this dying value and the pool
+///    itself. Any other live `GraphStorage` for the path would hold a
+///    third reference, and the entry is then left untouched — so
+///    same-path sharing is preserved for as long as any handle lives.
+///  * The count is read while holding the pool lock, and every open
+///    path (`with_durability_inner`) must take that same lock before it
+///    can clone the entry. The count therefore cannot change between
+///    the test and the removal.
+///  * The `Arc` is dropped *after* the lock is released, but only once a
+///    `PoolSlot::Closing` marker stands in its place. This is why `db`
+///    is an `Option`: it lets `Drop` move the `Arc` out and decide when
+///    the `Database` dies. A competing opener can still never observe a
+///    vacated slot for a path whose file is open — it sees `Closing` and
+///    waits — so `Database::create` never races a live instance, which
+///    is the same guarantee the earlier drop-inside-the-lock version
+///    gave. What changed is the cost: destroying a `Database` runs
+///    redb's teardown and its final fsync, and doing that under a
+///    process-global lock meant one eviction blocked every unrelated
+///    graph open in the process (see `PoolSlot`).
+///  * The `ptr_eq` check refuses to evict an entry that is not the one
+///    this value was handed (e.g. after a pool clear + reopen), putting
+///    it back rather than dropping a stranger's database. A transient
+///    marker left by another thread takes the same path: not ours, so
+///    restore it and touch nothing.
+impl Drop for GraphStorage {
+    fn drop(&mut self) {
+        let Some(arc) = self.db.take() else {
+            return;
+        };
+        let mut pool = DB_POOL.lock();
+
+        // 2 == this value + the pool's own reference. Anything higher
+        // means another live handle shares the path: release only our
+        // own reference and leave the entry alone.
+        let marker = if Arc::strong_count(&arc) == 2 {
+            match pool.remove(&self.path) {
+                Some(PoolSlot::Open(pooled)) if Arc::ptr_eq(&pooled, &arc) => {
+                    // Our entry. Drop the pool's reference (a refcount
+                    // decrement only — `arc` still holds the database
+                    // alive) and hand the slot to a `Closing` marker
+                    // before the lock goes. From here until the marker
+                    // clears, an opener for this path waits instead of
+                    // creating a second Database over a file redb has
+                    // not let go of yet.
+                    drop(pooled);
+                    Some(PoolMarker::publish(
+                        &mut pool,
+                        self.path.clone(),
+                        PoolSlot::Closing,
+                    ))
+                }
+                Some(other) => {
+                    // Not the entry we were handed. Restore it untouched.
+                    pool.insert(self.path.clone(), other);
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // The expensive half. Destroying the `Database` runs redb's
+        // teardown and its final fsync; that is precisely what must not
+        // happen while the process-global pool lock is held.
+        drop(pool);
+        drop(arc);
+
+        // Clears the `Closing` slot and wakes everyone waiting on it.
+        drop(marker);
+    }
 }
 
 #[cfg(feature = "storage")]
@@ -112,7 +306,10 @@ impl GraphStorage {
         Self::with_durability_inner(path, Some(durability))
     }
 
-    fn with_durability_inner<P: AsRef<Path>>(path: P, durability: Option<Durability>) -> Result<Self> {
+    fn with_durability_inner<P: AsRef<Path>>(
+        path: P,
+        durability: Option<Durability>,
+    ) -> Result<Self> {
         let path_ref = path.as_ref();
 
         // Create parent directories if they don't exist
@@ -148,46 +345,92 @@ impl GraphStorage {
             }
         }
 
-        // Check if we already have a Database instance for this path
-        let db = {
+        // Check if we already have a Database instance for this path.
+        //
+        // Neither `Database::create` nor the seed transaction runs under
+        // the pool lock. The seed transaction ends in `commit()`, which
+        // under `Durability::Immediate` is an fsync, and an fsync inside a
+        // process-global critical section is what made a single slow open
+        // stall every other graph in the process. The `Opening` marker
+        // carries the only guarantee the lock was really providing — that
+        // one path never has two `Database::create` calls in flight, and
+        // never has one while a live `Database` still holds the file.
+        let db = loop {
             let mut pool = DB_POOL.lock();
 
-            if let Some(existing_db) = pool.get(&path_buf) {
+            if let Some(PoolSlot::Open(existing_db)) = pool.get(&path_buf) {
                 // Reuse existing database connection
-                Arc::clone(existing_db)
-            } else {
-                // Create new database and add to pool. Per-database
-                // durability was removed in redb 2.x — durability is
-                // applied per-transaction in `begin_write_txn`.
-                let new_db = Arc::new(Database::create(&path_buf)?);
-
-                // Initialize tables and seed Atlas metadata in the same txn
-                // so the format-version key + LSN seed are atomic with
-                // table creation.
-                let mut write_txn = new_db.begin_write()?;
-                if let Some(d) = durability {
-                    write_txn.set_durability(d);
-                }
-                {
-                    let _ = write_txn.open_table(NODES_TABLE)?;
-                    let _ = write_txn.open_table(EDGES_TABLE)?;
-                    let _ = write_txn.open_table(HYPEREDGES_TABLE)?;
-                    let mut meta = write_txn.open_table(METADATA_TABLE)?;
-                    if meta.get(META_KEY_FORMAT_VERSION)?.is_none() {
-                        meta.insert(META_KEY_FORMAT_VERSION, ATLAS_FORMAT_VERSION)?;
-                    }
-                    if meta.get(META_KEY_LSN)?.is_none() {
-                        meta.insert(META_KEY_LSN, "0")?;
-                    }
-                }
-                write_txn.commit()?;
-
-                pool.insert(path_buf, Arc::clone(&new_db));
-                new_db
+                break Arc::clone(existing_db);
             }
+            if pool.contains_key(&path_buf) {
+                // `Opening` or `Closing`: another thread is mid-create or
+                // mid-teardown for this exact path. Sleep until it
+                // publishes a result, then re-read the map — the slot may
+                // then be `Open` (share it) or absent (that thread failed,
+                // so we take the create over ourselves). `wait` releases
+                // the lock while parked, so the thread we are waiting on
+                // can make progress.
+                DB_POOL_CV.wait(&mut pool);
+                continue;
+            }
+
+            // The slot is ours to fill. Publish the marker before letting
+            // the lock go; if the create below fails or unwinds, the
+            // marker's drop restores the empty slot and wakes the waiters
+            // so the failure is retryable rather than permanently wedging
+            // this path.
+            let marker = PoolMarker::publish(&mut pool, path_buf.clone(), PoolSlot::Opening);
+            drop(pool);
+
+            // Create new database and add to pool. Per-database
+            // durability was removed in redb 2.x — durability is
+            // applied per-transaction in `begin_write_txn`.
+            let new_db = Arc::new(Database::create(&path_buf)?);
+
+            // Initialize tables and seed Atlas metadata in the same txn
+            // so the format-version key + LSN seed are atomic with
+            // table creation.
+            let mut write_txn = new_db.begin_write()?;
+            if let Some(d) = durability {
+                write_txn.set_durability(d);
+            }
+            {
+                let _ = write_txn.open_table(NODES_TABLE)?;
+                let _ = write_txn.open_table(EDGES_TABLE)?;
+                let _ = write_txn.open_table(HYPEREDGES_TABLE)?;
+                let mut meta = write_txn.open_table(METADATA_TABLE)?;
+                if meta.get(META_KEY_FORMAT_VERSION)?.is_none() {
+                    meta.insert(META_KEY_FORMAT_VERSION, ATLAS_FORMAT_VERSION)?;
+                }
+                if meta.get(META_KEY_LSN)?.is_none() {
+                    meta.insert(META_KEY_LSN, "0")?;
+                }
+            }
+            write_txn.commit()?;
+
+            {
+                let mut pool = DB_POOL.lock();
+                pool.insert(path_buf.clone(), PoolSlot::Open(Arc::clone(&new_db)));
+            }
+            marker.resolved();
+
+            break new_db;
         };
 
-        Ok(Self { db, durability })
+        Ok(Self {
+            db: Some(db),
+            path: path_buf,
+            durability,
+        })
+    }
+
+    /// The pooled database. Infallible in practice: `db` is only ever
+    /// `None` inside `Drop`, after which no method can be called.
+    #[inline]
+    fn db(&self) -> &Database {
+        self.db
+            .as_ref()
+            .expect("GraphStorage used after drop released its database")
     }
 
     // --- Atlas intent 01: LSN counter + digest helpers ---
@@ -197,7 +440,7 @@ impl GraphStorage {
     /// FR-07 / NFR-04 contract (per-mutation fdatasync) holds without
     /// each caller having to remember.
     fn begin_write_txn(&self) -> Result<WriteTransaction> {
-        let mut write_txn = self.db.begin_write()?;
+        let mut write_txn = self.db().begin_write()?;
         if let Some(d) = self.durability {
             write_txn.set_durability(d);
         }
@@ -239,7 +482,7 @@ impl GraphStorage {
     /// Read the current LSN (FR-12 backing primitive). Reads the
     /// committed value so a writer mid-transaction is not observed.
     pub fn current_lsn(&self) -> Result<u64> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(METADATA_TABLE)?;
         Ok(table
             .get(META_KEY_LSN)?
@@ -250,7 +493,7 @@ impl GraphStorage {
     /// Read the on-disk format version (FR-27). Empty string when the
     /// key is absent (legacy DBs created before this contract).
     pub fn format_version(&self) -> Result<String> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(METADATA_TABLE)?;
         Ok(table
             .get(META_KEY_FORMAT_VERSION)?
@@ -262,7 +505,11 @@ impl GraphStorage {
     /// (FR-28). Subsequent opens: the caller compares the on-disk
     /// digests against the in-process model; mismatches are warn-only,
     /// never fatal (mirrors snapshot DD-08).
-    pub fn seed_or_check_digests(&self, edge_types_digest: &str, node_labels_digest: &str) -> Result<DigestCheck> {
+    pub fn seed_or_check_digests(
+        &self,
+        edge_types_digest: &str,
+        node_labels_digest: &str,
+    ) -> Result<DigestCheck> {
         let write_txn = self.begin_write_txn()?;
         let result;
         {
@@ -351,7 +598,7 @@ impl GraphStorage {
 
     /// Get a node by ID
     pub fn get_node(&self, id: &str) -> Result<Option<Node>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(NODES_TABLE)?;
 
         let Some(node_data) = table.get(id)? else {
@@ -381,7 +628,7 @@ impl GraphStorage {
 
     /// Get all node IDs
     pub fn all_node_ids(&self) -> Result<Vec<NodeId>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(NODES_TABLE)?;
 
         let mut ids = Vec::new();
@@ -434,7 +681,7 @@ impl GraphStorage {
 
     /// Get an edge by ID
     pub fn get_edge(&self, id: &str) -> Result<Option<Edge>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(EDGES_TABLE)?;
 
         let Some(edge_data) = table.get(id)? else {
@@ -483,7 +730,7 @@ impl GraphStorage {
 
     /// Get all edge IDs
     pub fn all_edge_ids(&self) -> Result<Vec<EdgeId>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(EDGES_TABLE)?;
 
         let mut ids = Vec::new();
@@ -536,7 +783,7 @@ impl GraphStorage {
 
     /// Get a hyperedge by ID
     pub fn get_hyperedge(&self, id: &str) -> Result<Option<Hyperedge>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(HYPEREDGES_TABLE)?;
 
         let Some(hyperedge_data) = table.get(id)? else {
@@ -566,7 +813,7 @@ impl GraphStorage {
 
     /// Get all hyperedge IDs
     pub fn all_hyperedge_ids(&self) -> Result<Vec<HyperedgeId>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(HYPEREDGES_TABLE)?;
 
         let mut ids = Vec::new();
@@ -599,7 +846,7 @@ impl GraphStorage {
 
     /// Get metadata
     pub fn get_metadata(&self, key: &str) -> Result<Option<String>> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(METADATA_TABLE)?;
 
         let value = table.get(key)?.map(|v| v.value().to_string());
@@ -610,21 +857,21 @@ impl GraphStorage {
 
     /// Get the number of nodes
     pub fn node_count(&self) -> Result<usize> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(NODES_TABLE)?;
         Ok(table.iter()?.count())
     }
 
     /// Get the number of edges
     pub fn edge_count(&self) -> Result<usize> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(EDGES_TABLE)?;
         Ok(table.iter()?.count())
     }
 
     /// Get the number of hyperedges
     pub fn hyperedge_count(&self) -> Result<usize> {
-        let read_txn = self.db.begin_read()?;
+        let read_txn = self.db().begin_read()?;
         let table = read_txn.open_table(HYPEREDGES_TABLE)?;
         Ok(table.iter()?.count())
     }
@@ -721,11 +968,13 @@ mod tests {
     #[test]
     fn test_lsn_monotonic_across_writes() -> Result<()> {
         let dir = tempdir()?;
-        let storage = GraphStorage::with_durability(
-            dir.path().join("lsn.db"),
-            Durability::Immediate,
-        )?;
-        assert_eq!(storage.current_lsn()?, 0, "freshly opened DB starts at LSN=0");
+        let storage =
+            GraphStorage::with_durability(dir.path().join("lsn.db"), Durability::Immediate)?;
+        assert_eq!(
+            storage.current_lsn()?,
+            0,
+            "freshly opened DB starts at LSN=0"
+        );
 
         for i in 0..5 {
             let node = NodeBuilder::new()
@@ -764,10 +1013,8 @@ mod tests {
     #[test]
     fn test_seed_or_check_digests_first_run_then_match() -> Result<()> {
         let dir = tempdir()?;
-        let storage = GraphStorage::with_durability(
-            dir.path().join("digest.db"),
-            Durability::Immediate,
-        )?;
+        let storage =
+            GraphStorage::with_durability(dir.path().join("digest.db"), Durability::Immediate)?;
         let edge_d = "abc";
         let node_d = "xyz";
         match storage.seed_or_check_digests(edge_d, node_d)? {
@@ -779,7 +1026,11 @@ mod tests {
             other => panic!("second run with same digests should Match, got {:?}", other),
         }
         match storage.seed_or_check_digests("abc-CHANGED", node_d)? {
-            DigestCheck::Mismatch { edge_disk, edge_runtime, .. } => {
+            DigestCheck::Mismatch {
+                edge_disk,
+                edge_runtime,
+                ..
+            } => {
                 assert_eq!(edge_disk, "abc");
                 assert_eq!(edge_runtime, "abc-CHANGED");
             }
@@ -791,17 +1042,19 @@ mod tests {
     #[test]
     fn test_metadata_user_keys_bump_lsn_reserved_keys_do_not() -> Result<()> {
         let dir = tempdir()?;
-        let storage = GraphStorage::with_durability(
-            dir.path().join("meta.db"),
-            Durability::Immediate,
-        )?;
+        let storage =
+            GraphStorage::with_durability(dir.path().join("meta.db"), Durability::Immediate)?;
         let lsn0 = storage.current_lsn()?;
         storage.set_metadata("user_key", "value")?;
         assert_eq!(storage.current_lsn()?, lsn0 + 1, "user metadata bumps LSN");
 
         // Reserved keys (the LSN counter itself) must not bump on write.
         storage.set_metadata("__atlas_format_version", "1.0")?;
-        assert_eq!(storage.current_lsn()?, lsn0 + 1, "reserved-key writes do NOT bump LSN");
+        assert_eq!(
+            storage.current_lsn()?,
+            lsn0 + 1,
+            "reserved-key writes do NOT bump LSN"
+        );
         Ok(())
     }
 
@@ -815,15 +1068,177 @@ mod tests {
                 storage.insert_node(&NodeBuilder::new().label("X").build())?;
             }
             assert_eq!(storage.current_lsn()?, 3);
-            // Drop the storage and the connection-pool entry by clearing
-            // the global pool key so a fresh open sees the existing file.
         }
-        // Force the global DB_POOL to drop its handle for this path so
-        // the second open re-creates Database from disk (proves WAL
-        // replay would carry the LSN forward in a kill -9 scenario).
-        DB_POOL.lock().clear();
+        // Dropping the last handle for this path releases its DB_POOL entry
+        // (see `impl Drop for GraphStorage`), so the second open re-creates
+        // Database from disk — which is what proves WAL replay would carry
+        // the LSN forward in a kill -9 scenario.
+        //
+        // This deliberately no longer calls `DB_POOL.lock().clear()`. A global
+        // clear drops the pool's Arc for EVERY path while other tests' handles
+        // are still live, so their next open finds no pool entry and calls
+        // Database::create on a file redb still holds open — "Database already
+        // open. Cannot acquire lock." under `--test-threads > 1`. Scoped
+        // release via Drop is both sufficient here and sound.
+        assert!(!pooled(&path), "last handle drop should release the pool entry");
         let reopened = GraphStorage::with_durability(&path, Durability::Immediate)?;
         assert_eq!(reopened.current_lsn()?, 3, "LSN survives reopen");
+        Ok(())
+    }
+
+    // --- Atlas intent 01 / NFR-06: DB_POOL release semantics ---
+
+    /// Count open file descriptors for this process (Linux).
+    fn fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|d| d.count())
+            .unwrap_or(0)
+    }
+
+    /// NFR-06: opening N distinct graph paths and dropping each must
+    /// release every one of those pool entries. Before the Drop impl the
+    /// pool grew by N and never came back.
+    ///
+    /// Assertions key off THIS test's own paths, never the global
+    /// `DB_POOL` length: the pool is process-wide, so sibling storage
+    /// tests running on other threads make an absolute length assertion
+    /// spuriously fail under `--test-threads > 1`.
+    #[test]
+    fn test_pool_releases_distinct_paths_on_drop() -> Result<()> {
+        let dir = tempdir()?;
+        const N: usize = 60;
+
+        // Warm up one open/close so lazily-initialised FDs are not
+        // attributed to the loop below.
+        drop(GraphStorage::new(dir.path().join("warmup.db"))?);
+
+        let mine: Vec<PathBuf> = (0..N).map(|i| dir.path().join(format!("g{i}.db"))).collect();
+        let fd_baseline = fd_count();
+
+        for p in &mine {
+            let storage = GraphStorage::new(p)?;
+            storage.insert_node(&NodeBuilder::new().label("X").build())?;
+            drop(storage);
+        }
+
+        // Hoist both lock/count reads into locals before formatting: two
+        // DB_POOL.lock() calls inside one statement would keep both guards
+        // alive and self-deadlock the non-reentrant parking_lot Mutex.
+        let leaked: Vec<&PathBuf> = {
+            let pool = DB_POOL.lock();
+            mine.iter().filter(|p| pool.contains_key(*p)).collect()
+        };
+        let fd_after = fd_count();
+        println!(
+            "NFR-06 distinct_paths N={N} leaked_pool_entries={} fd {fd_baseline}->{fd_after} (delta {})",
+            leaked.len(),
+            fd_after as i64 - fd_baseline as i64
+        );
+
+        assert!(
+            leaked.is_empty(),
+            "{} of {N} distinct-path pool entries were never released (e.g. {:?})",
+            leaked.len(),
+            leaked.first()
+        );
+        // The defect was +1 FD per path (+60 here). A handful of FDs of
+        // slack absorbs sibling tests opening files on other threads
+        // while still failing decisively on per-path retention.
+        assert!(
+            fd_after <= fd_baseline + 8,
+            "FD count grew by {} over {N} distinct paths (baseline {fd_baseline}, after {fd_after})",
+            fd_after as i64 - fd_baseline as i64
+        );
+        Ok(())
+    }
+
+    /// Is `path` currently pooled? Scoped to one key so the check is
+    /// immune to sibling tests mutating the process-wide pool.
+    fn pooled(path: &Path) -> bool {
+        DB_POOL.lock().contains_key(path)
+    }
+
+    /// Constraint 1: while any handle for a path is alive, a second open
+    /// MUST return the same `Database`, never a second one over the same
+    /// redb file. Closing one handle must not invalidate the other.
+    #[test]
+    fn test_same_path_sharing_survives_partial_close() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("shared.db");
+
+        let a = GraphStorage::new(&path)?;
+        let b = GraphStorage::new(&path)?;
+
+        // Same underlying Database instance, not a second one.
+        assert!(
+            Arc::ptr_eq(a.db.as_ref().unwrap(), b.db.as_ref().unwrap()),
+            "second open created a SECOND Database over one redb path"
+        );
+        assert!(pooled(&path), "path should be pooled while handles are live");
+
+        a.insert_node(&NodeBuilder::new().label("A").build())?;
+        drop(a);
+
+        // Dropping `a` must NOT evict: `b` is still live.
+        assert!(
+            pooled(&path),
+            "pool evicted an entry that still has a live handle"
+        );
+        // `b` is still fully usable after `a` closed.
+        b.insert_node(&NodeBuilder::new().label("B").build())?;
+        assert_eq!(b.node_count()?, 2, "surviving handle still works");
+
+        // A fresh open while `b` lives still shares.
+        let c = GraphStorage::new(&path)?;
+        assert!(
+            Arc::ptr_eq(b.db.as_ref().unwrap(), c.db.as_ref().unwrap()),
+            "reopen while live handle exists must share"
+        );
+        drop(c);
+        drop(b);
+
+        // Last handle gone -> entry released.
+        assert!(
+            !pooled(&path),
+            "pool did not release after the last handle closed"
+        );
+        Ok(())
+    }
+
+    /// The pool must survive concurrent open/close churn on one path
+    /// without ever minting a second Database.
+    #[test]
+    fn test_concurrent_same_path_open_close() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("race.db");
+        // Hold one handle open for the whole test so the path is never
+        // fully released; every racing open must observe the same Arc.
+        let anchor = GraphStorage::new(&path)?;
+        // Compare as an address (usize): a raw *const Database is not Send.
+        let anchor_addr = Arc::as_ptr(anchor.db.as_ref().unwrap()) as usize;
+
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let p = path.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let s = GraphStorage::new(&p).expect("open");
+                    assert_eq!(
+                        Arc::as_ptr(s.db.as_ref().unwrap()) as usize,
+                        anchor_addr,
+                        "concurrent open minted a second Database"
+                    );
+                    drop(s);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        assert!(pooled(&path), "anchor keeps the path pooled");
+        drop(anchor);
+        assert!(!pooled(&path), "released after anchor dropped");
         Ok(())
     }
 }

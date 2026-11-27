@@ -180,18 +180,16 @@ impl HnswIndex {
                             .iter()
                             .filter_map(|cid| {
                                 vectors_for_prune.get(cid).map(|cv| {
-                                    let d = calculate_distance(neighbor_vec, cv, self.config.metric)
-                                        .unwrap_or(f32::MAX);
+                                    let d =
+                                        calculate_distance(neighbor_vec, cv, self.config.metric)
+                                            .unwrap_or(f32::MAX);
                                     (cid.clone(), d)
                                 })
                             })
                             .collect();
-                        scored.sort_by(|a, b| {
-                            a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal)
-                        });
+                        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
                         scored.truncate(self.config.m);
-                        *neighbor_connections =
-                            scored.into_iter().map(|(cid, _)| cid).collect();
+                        *neighbor_connections = scored.into_iter().map(|(cid, _)| cid).collect();
                     } else {
                         // Owning vector unexpectedly absent — keep the M most
                         // recently added edges rather than the oldest, which

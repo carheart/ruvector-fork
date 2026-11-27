@@ -216,9 +216,9 @@ impl VectorDB {
                 None => continue,
             };
 
-            let matches = filters.iter().all(|(key, value)| {
-                metadata.get(key).map(|v| v == value).unwrap_or(false)
-            });
+            let matches = filters
+                .iter()
+                .all(|(key, value)| metadata.get(key).map(|v| v == value).unwrap_or(false));
             if !matches {
                 continue;
             }
@@ -228,9 +228,8 @@ impl VectorDB {
                 None => continue,
             };
 
-            let dist =
-                calculate_distance(&query.vector, &vec, self.config.distance_metric)
-                    .unwrap_or(f32::MAX);
+            let dist = calculate_distance(&query.vector, &vec, self.config.distance_metric)
+                .unwrap_or(f32::MAX);
 
             if let Some(threshold) = query.threshold {
                 if dist > threshold {
